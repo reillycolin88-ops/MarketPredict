@@ -4,7 +4,7 @@ import pandas as pd
 import yfinance as yf
 import plotly.graph_objects as go
 st.set_page_config(page_title='MarketPredict',page_icon='📈',layout='wide')
-st.title('MarketPredict')
+st.title('MarketPredict 2.0')
 st.caption('Historical analogs • block bootstrap • scenario analysis | Personal research')
 @st.cache_data(ttl=3600)
 def load(ticker):
@@ -35,6 +35,59 @@ with st.sidebar:
     shock=st.slider('Hypothetical immediate price shock (%)',-80,80,0)/100
     seed=st.number_input('Random seed',value=42,min_value=0)
     upload=st.file_uploader('Optional CSV (Date, Close)',type='csv')
+    page=st.radio('Dashboard',['Stock forecast','My Portfolio'])
+if page=='My Portfolio':
+    st.header('My Portfolio')
+    st.caption('Enter USD cost basis and split-adjusted average purchase price. USD-listed stocks only. Session data is not saved permanently; export before leaving.')
+    fields=['Ticker','Amount invested','Average purchase price']
+    if 'holdings' not in st.session_state: st.session_state.holdings=pd.DataFrame({'Ticker':pd.Series(dtype=str),'Amount invested':pd.Series(dtype=float),'Average purchase price':pd.Series(dtype=float)})
+    if 'editor_version' not in st.session_state: st.session_state.editor_version=0
+    incoming=st.file_uploader('Import saved portfolio',type='csv',key='portfolio_import')
+    if incoming and st.button('Load portfolio CSV'):
+        try:
+            imported=pd.read_csv(incoming)[fields]
+            for field in fields[1:]: imported[field]=pd.to_numeric(imported[field],errors='raise')
+            st.session_state.holdings=imported
+            st.session_state.editor_version+=1
+            st.rerun()
+        except Exception as e: st.error(f'Invalid portfolio CSV: {e}')
+    edited=st.data_editor(st.session_state.holdings,num_rows='dynamic',hide_index=True,key=f'holdings_{st.session_state.editor_version}',column_config={'Ticker':st.column_config.TextColumn(required=True),'Amount invested':st.column_config.NumberColumn(format='$%.2f',min_value=0.01,required=True),'Average purchase price':st.column_config.NumberColumn(format='$%.2f',min_value=0.0001,required=True)},use_container_width=True)
+    if st.button('Save holdings / refresh values'):
+        st.session_state.holdings=edited.copy(); st.session_state.editor_version+=1; st.rerun()
+    st.download_button('Export portfolio inputs',edited.to_csv(index=False),'portfolio.csv','text/csv')
+    rows=[]; failures=[]; positions=[]
+    for _,row in edited.iterrows():
+        try:
+            symbol=str(row['Ticker']).strip().upper(); cost=float(row['Amount invested']); entry=float(row['Average purchase price'])
+            if not symbol or symbol=='NAN' or not np.isfinite([cost,entry]).all() or min(cost,entry)<=0: raise ValueError('Enter a ticker and positive amounts')
+            p=load(symbol); price=float(p.iloc[-1]); shares=cost/entry; value=shares*price
+            rows.append([symbol,cost,entry,shares,price,value,value-cost,(value/cost-1)*100,str(p.index[-1].date())]); positions.append((symbol,cost,shares,p))
+        except Exception as e: failures.append(f"{row.get('Ticker','')}: {e}")
+    for msg in failures: st.warning(msg)
+    if rows:
+        result=pd.DataFrame(rows,columns=['Ticker','Invested','Average cost','Shares','Latest close','Current value','Gain/loss','Return %','Price date'])
+        cost=result.Invested.sum(); value=result['Current value'].sum()
+        if failures: st.warning('Totals exclude invalid or unavailable holdings.')
+        a,b,c=st.columns(3); a.metric('Total invested',f'${cost:,.2f}'); b.metric('Current value',f'${value:,.2f}'); c.metric('Profit / loss',f'${value-cost:,.2f}',f'{value/cost-1:.2%}')
+        st.dataframe(result.style.format({k:'${:,.2f}' for k in ['Invested','Average cost','Latest close','Current value','Gain/loss']} | {'Shares':'{:,.4f}','Return %':'{:.2f}%'}),hide_index=True,use_container_width=True)
+        st.plotly_chart(go.Figure(go.Pie(labels=result.Ticker,values=result['Current value'],hole=.55)).update_layout(template='plotly_dark',title='Current portfolio allocation'),use_container_width=True)
+        st.download_button('Export portfolio performance',result.to_csv(index=False),'portfolio_performance.csv','text/csv')
+        st.subheader('Projected investment values')
+        st.caption('Uses sidebar simulation settings. Individual holding percentiles are not a joint portfolio forecast; cross-stock correlations are not modeled.')
+        if st.button('Run portfolio forecasts'):
+            projections=[]
+            for symbol,cost,shares,p in positions:
+                try:
+                    if len(p)<150 or (p<=0).any(): raise ValueError('Insufficient valid history')
+                    paths,_,_=simulate(p,days,n,block,analog,shock,int(seed)); terminal=paths[:,-1]*shares; low,mid,high=np.percentile(terminal,[5,50,95]); del paths
+                    projections.append([symbol,low,mid,high,mid-cost,np.mean(terminal<cost)*100])
+                except Exception as e: st.warning(f'{symbol}: {e}')
+            if projections:
+                forecast=pd.DataFrame(projections,columns=['Ticker','5th percentile','Median value','95th percentile','Median gain/loss vs cost','Probability below cost %'])
+                st.dataframe(forecast.style.format({k:'${:,.2f}' for k in forecast.columns[1:5]} | {'Probability below cost %':'{:.1f}%'}),hide_index=True,use_container_width=True)
+                st.download_button('Export investment forecasts',forecast.to_csv(index=False),'investment_forecasts.csv','text/csv')
+    st.caption('Latest available adjusted closes, not live brokerage balances. Excludes fees, taxes and cash flows. Simulations are conditional estimates, not guarantees.')
+    st.stop()
 try:
     if upload:
         d=pd.read_csv(upload); p=pd.Series(pd.to_numeric(d.Close).values,index=pd.to_datetime(d.Date)).sort_index().dropna(); p=p[~p.index.duplicated(keep='last')]
@@ -48,6 +101,11 @@ try:
         fig.add_scatter(x=x,y=q[lo],line=dict(width=0),showlegend=False); fig.add_scatter(x=x,y=q[hi],fill='tonexty',fillcolor=color,line=dict(width=0),name='90% range' if lo==0 else '50% range')
     fig.add_scatter(x=x,y=q[2],name='Median',line=dict(color='#38bdf8',width=3)); fig.update_layout(template='plotly_dark',xaxis_title='Future trading days',yaxis_title='Adjusted price'); st.plotly_chart(fig,use_container_width=True)
     st.write(f'5th percentile: ${q[0,-1]:,.2f} | 95th percentile: ${q[4,-1]:,.2f} | Probability of terminal loss >20%: {np.mean(end<last*.8):.1%}')
+    st.subheader('Investment value calculator')
+    amount=st.number_input('Amount originally invested ($)',min_value=0.,value=1000.,step=100.,key=f'amount_{ticker}')
+    entry=st.number_input('Average purchase price ($)',min_value=0.0001,value=max(.0001,last),format='%.4f',key=f'entry_{ticker}')
+    shares=amount/entry; a,b,c=st.columns(3); a.metric('Shares owned',f'{shares:,.4f}'); b.metric('Current value',f'${shares*last:,.2f}'); c.metric('Median projected value',f'${shares*q[2,-1]:,.2f}',f'${shares*q[2,-1]-amount:,.2f} vs cost')
+    st.write(f'Projected 5th–95th percentile: ${shares*q[0,-1]:,.2f} – ${shares*q[4,-1]:,.2f}')
     st.subheader('Historical price'); st.line_chart(p)
     st.subheader('Closest historical market patterns'); ids=np.argsort(dist)[:10]; st.dataframe(pd.DataFrame({'Analog date':[p.index[starts[i]].date() for i in ids],'Similarity distance':dist[ids],'Following block return':[float(p.iloc[starts[i]+block]/p.iloc[starts[i]]-1) for i in ids]}),hide_index=True)
     st.subheader('Walk-forward validation'); st.caption('Up to 20 non-overlapping historical forecasts; no future prices used for training. Scenario shock excluded.')
